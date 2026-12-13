@@ -2,6 +2,12 @@ import asyncio
 import logging
 import signal
 from typing import List
+
+try:
+    asyncio.get_running_loop()
+except RuntimeError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
 from pyrogram import Client, filters
 from pyrogram.types import Message
 from config import Config
@@ -57,7 +63,6 @@ async def main() -> None:
             in_memory=True,
         )
 
-    # Use userbot_1 as scanner/sender if available for private/200+ channels; else main_bot
     primary_scanner: Client = userbot_1 or main_bot
     forwarder = ForwarderEngine(sender_client=primary_scanner)
 
@@ -73,7 +78,12 @@ async def main() -> None:
         worker_count = len(listeners)
 
         @client_obj.on_message(filters.channel)
-        async def _on_channel_msg(client: Client, message: Message, w_idx: int = idx, w_cnt: int = worker_count) -> None:
+        async def _on_channel_msg(
+            client: Client,
+            message: Message,
+            w_idx: int = idx,
+            w_cnt: int = worker_count,
+        ) -> None:
             if not message or not message.chat:
                 return
             cid = message.chat.id
@@ -81,16 +91,19 @@ async def main() -> None:
                 return
             if not await sources_repo.is_active_source(cid):
                 return
-            # Evenly distribute across available clients when multiple are active
             if w_cnt > 1 and (abs(cid) % w_cnt) != w_idx:
                 return
             await forwarder.handle_live_message(client, message)
 
     for c in listeners:
         await c.start()
+        try:
+            async for _ in c.get_dialogs():
+                pass
+        except Exception as exc:
+            logger.warning(f"Dialog warmup warning for {c.name}: {exc}")
         logger.info(f"Started client: {c.name}")
 
-    # Resume unfinished batch jobs from MongoDB checkpoints
     resumable_jobs = await jobs_repo.get_resumable_jobs()
     for job in resumable_jobs:
         cid = int(job["channel_id"])
@@ -129,4 +142,4 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
-                  
+        
