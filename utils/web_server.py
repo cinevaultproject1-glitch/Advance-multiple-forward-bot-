@@ -10,9 +10,7 @@ class HealthWebServer:
         self.port = port
         self._app = web.Application()
         self._app.router.add_get("/", self._health_handler)
-        self._app.router.add_head("/", self._health_handler)
         self._app.router.add_get("/health", self._health_handler)
-        self._app.router.add_head("/health", self._health_handler)
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
 
@@ -29,4 +27,4 @@ class HealthWebServer:
     async def stop(self) -> None:
         if self._runner:
             await self._runner.cleanup()
-          
+            
