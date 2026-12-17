@@ -23,19 +23,24 @@ def _is_admin(user_id: Optional[int]) -> bool:
     return int(user_id) in Config.ADMIN_IDS
 
 
+def _destination_ids_set() -> set:
+    try:
+        return {int(x) for x in Config.all_destination_ids() if x is not None}
+    except Exception:
+        return set()
+
+
 def _extract_channel_ids(text: str) -> Tuple[List[int], str]:
-    """
-    Text se -100... ya negative/numeric channel IDs nikaalta hai,
-    aur agar aakhir mein koi valid category word ho toh use return karta hai.
-    """
     tokens = re.split(r"[\s,;]+", text.strip())
     ids: List[int] = []
     seen = set()
     category_override = "auto"
 
-    valid_categories = set(Config.MEDIA_TARGET_CHANNELS.keys()) | set(
-        Config.LINK_TARGET_CHANNELS.keys()
-    ) | {"auto", "scrap"}
+    valid_categories = (
+        set(getattr(Config, "MEDIA_TARGET_CHANNELS", {}).keys())
+        | set(getattr(Config, "LINK_TARGET_CHANNELS", {}).keys())
+        | {"auto", "scrap"}
+    )
 
     for tok in tokens:
         t = tok.strip()
@@ -52,82 +57,6 @@ def _extract_channel_ids(text: str) -> Tuple[List[int], str]:
     return ids, category_override
 
 
-async def _upsert_source(channel_id: int, default_category: str = "auto") -> None:
-    for fn_name in ("add_source", "upsert_source", "set_source", "activate_source"):
-        fn = getattr(sources_repo, fn_name, None)
-        if callable(fn):
-            try:
-                res = fn(channel_id, default_category)
-            except TypeError:
-                res = fn(channel_id)
-            if asyncio.iscoroutine(res):
-                await res
-            return
-
-
-async def _list_sources() -> List[dict]:
-    for fn_name in ("get_active_sources", "get_all_sources", "list_sources"):
-        fn = getattr(sources_repo, fn_name, None)
-        if callable(fn):
-            res = fn()
-            items = await res if asyncio.iscoroutine(res) else res
-            return list(items or [])
-    return []
-
-
-async def _remove_source(channel_id: int) -> None:
-    for fn_name in ("remove_source", "delete_source", "deactivate_source"):
-        fn = getattr(sources_repo, fn_name, None)
-        if callable(fn):
-            res = fn(channel_id)
-            if asyncio.iscoroutine(res):
-                await res
-            return
-
-
-async def _create_job(
-    channel_id: int,
-    start_id: int,
-    end_id: int = 0,
-    category_override: str = "",
-) -> str:
-    for fn_name in ("create_job", "add_job"):
-        fn = getattr(jobs_repo, fn_name, None)
-        if callable(fn):
-            try:
-                res = fn(
-                    channel_id=channel_id,
-                    start_id=start_id,
-                    end_id=end_id,
-                    category_override=category_override,
-                )
-            except TypeError:
-                res = fn(channel_id, start_id, end_id)
-            job_id = await res if asyncio.iscoroutine(res) else res
-            return str(job_id or f"job_{channel_id}_{start_id}")
-    return f"job_{channel_id}_{start_id}"
-
-
-async def _get_checkpoint(channel_id: int) -> int:
-    for fn_name in ("get_last_message_id", "get_checkpoint"):
-        fn = getattr(checkpoints_repo, fn_name, None)
-        if callable(fn):
-            res = fn(channel_id)
-            val = await res if asyncio.iscoroutine(res) else res
-            return int(val or 0)
-    return 0
-
-
-async def _set_checkpoint(channel_id: int, msg_id: int) -> None:
-    for fn_name in ("set_last_message_id", "update_checkpoint", "save_checkpoint"):
-        fn = getattr(checkpoints_repo, fn_name, None)
-        if callable(fn):
-            res = fn(channel_id, msg_id)
-            if asyncio.iscoroutine(res):
-                await res
-            return
-
-
 def register_commands(
     app: Client,
     forwarder: ForwarderEngine,
@@ -139,14 +68,12 @@ def register_commands(
             return
         await message.reply_text(
             "**Multi-Forward Bot Active**\n\n"
-            "**Source Management:**\n"
             "• `/addsource <id> [category]` — Single source add karein\n"
             "• `/addsources <id1> <id2> ... [category]` — 200+ IDs ek saath add karein\n"
             "• `/sources` — Active sources ki list dekhein\n"
-            "• `/delsource <id>` — Source remove/disable karein\n\n"
-            "**Batch & Checkpoint:**\n"
-            "• `/batch <id> [start_id] [end_id]` — Channel ka full batch chalayein\n"
-            "• `/batchall` — Sab active sources ka batch ek-ek karke chalayein\n"
+            "• `/delsource <id>` — Source remove karein\n"
+            "• `/batch <id> [start_id] [end_id]` — Channel ka batch chalayein\n"
+            "• `/batchall` — Sab active sources ka sequential batch chalayein\n"
             "• `/checkpoint <id> [msg_id]` — Checkpoint dekhein ya set karein"
         )
 
@@ -154,13 +81,15 @@ def register_commands(
     async def _cmd_addsource(_client: Client, message: Message) -> None:
         if not _is_admin(message.from_user.id if message.from_user else None):
             return
-        raw = message.text or ""
-        ids, cat = _extract_channel_ids(raw)
+        ids, cat = _extract_channel_ids(message.text or "")
         if not ids:
             await message.reply_text("Usage: `/addsource -1001234567890 [category]`")
             return
         cid = ids[0]
-        await _upsert_source(cid, cat)
+        if cid in _destination_ids_set():
+            await message.reply_text(f"`{cid}` ek target/destination channel hai, ise source add nahi kar sakte.")
+            return
+        await sources_repo.add_source(cid, cat)
         await message.reply_text(f"Source added: `{cid}` (`{cat}`)")
 
     @app.on_message(filters.command(["addsources", "bulkadd"]))
@@ -173,17 +102,18 @@ def register_commands(
 
         ids, cat = _extract_channel_ids(raw)
         if not ids:
-            await message.reply_text(
-                "Kam se kam ek channel ID do.\n"
-                "Example: `/addsources -1001111111111 -1002222222222 ...`"
-            )
+            await message.reply_text("Kam se kam ek channel ID do.")
             return
 
-        status_msg = await message.reply_text(f"{len(ids)} channels add ho rahe hain...")
+        dest_set = _destination_ids_set()
+        filtered_ids = [cid for cid in ids if cid not in dest_set]
+        skipped_dest = len(ids) - len(filtered_ids)
+
+        status_msg = await message.reply_text(f"{len(filtered_ids)} channels add ho rahe hain...")
         added = 0
-        for cid in ids:
+        for cid in filtered_ids:
             try:
-                await _upsert_source(cid, cat)
+                await sources_repo.add_source(cid, cat)
                 added += 1
             except Exception as exc:
                 logger.error(f"Failed adding source {cid}: {exc}")
@@ -192,6 +122,7 @@ def register_commands(
             f"**Bulk Source Add Complete**\n"
             f"• Total parsed: `{len(ids)}`\n"
             f"• Added/Updated: `{added}`\n"
+            f"• Skipped (destination IDs): `{skipped_dest}`\n"
             f"• Default category: `{cat}`"
         )
 
@@ -199,7 +130,7 @@ def register_commands(
     async def _cmd_sources(_client: Client, message: Message) -> None:
         if not _is_admin(message.from_user.id if message.from_user else None):
             return
-        items = await _list_sources()
+        items = await sources_repo.get_active_sources()
         if not items:
             await message.reply_text("Koi active source channel nahi mila.")
             return
@@ -214,9 +145,7 @@ def register_commands(
                 cat = "auto"
             lines.append(f"{idx}. `{cid}` (`{cat}`)")
 
-        header = f"**Active Sources ({len(lines)}):**\n"
-        # Telegram message length limit (4096 chars) ke hisaab se chunks mein bhejein
-        chunk_text = header
+        chunk_text = f"**Active Sources ({len(lines)}):**\n"
         for line in lines:
             if len(chunk_text) + len(line) + 1 > 3900:
                 await message.reply_text(chunk_text)
@@ -233,7 +162,7 @@ def register_commands(
         if not ids:
             await message.reply_text("Usage: `/delsource -1001234567890`")
             return
-        await _remove_source(ids[0])
+        await sources_repo.remove_source(ids[0])
         await message.reply_text(f"Source removed/disabled: `{ids[0]}`")
 
     @app.on_message(filters.command("checkpoint"))
@@ -248,10 +177,10 @@ def register_commands(
         cid = ids[0]
         if len(tokens) >= 3 and re.fullmatch(r"\d+", tokens[2]):
             new_cp = int(tokens[2])
-            await _set_checkpoint(cid, new_cp)
+            await checkpoints_repo.set_last_message_id(cid, new_cp)
             await message.reply_text(f"Checkpoint set for `{cid}` -> `{new_cp}`")
             return
-        cp = await _get_checkpoint(cid)
+        cp = await checkpoints_repo.get_last_message_id(cid)
         await message.reply_text(f"Current checkpoint for `{cid}`: `{cp}`")
 
     @app.on_message(filters.command("batch"))
@@ -265,7 +194,7 @@ def register_commands(
             return
 
         cid = ids[0]
-        start_id = await _get_checkpoint(cid)
+        start_id = await checkpoints_repo.get_last_message_id(cid)
         end_id = 0
 
         numeric_args = [int(t) for t in tokens[1:] if re.fullmatch(r"-?\d+", t) and int(t) != cid]
@@ -274,7 +203,7 @@ def register_commands(
         if len(numeric_args) >= 2 and numeric_args[1] >= 0:
             end_id = numeric_args[1]
 
-        job_id = await _create_job(cid, start_id, end_id, "" if cat == "auto" else cat)
+        job_id = await jobs_repo.create_job(cid, start_id, end_id, "" if cat == "auto" else cat)
         await message.reply_text(
             f"Batch job started: `{job_id}`\nChannel: `{cid}` | Start ID: `{start_id}`"
         )
@@ -298,7 +227,7 @@ def register_commands(
             await message.reply_text("`/batchall` pehle se chal raha hai.")
             return
 
-        items = await _list_sources()
+        items = await sources_repo.get_active_sources()
         channel_ids: List[int] = []
         for item in items:
             cid = (item.get("channel_id") or item.get("_id")) if isinstance(item, dict) else item
@@ -313,8 +242,8 @@ def register_commands(
 
         async def _runner() -> None:
             for idx, cid in enumerate(channel_ids, start=1):
-                start_id = await _get_checkpoint(cid)
-                job_id = await _create_job(cid, start_id, 0, "")
+                start_id = await checkpoints_repo.get_last_message_id(cid)
+                job_id = await jobs_repo.create_job(cid, start_id, 0, "")
                 logger.info(f"BatchAll [{idx}/{len(channel_ids)}] starting on {cid} from {start_id}")
                 await forwarder.run_batch_job(
                     scanner_client=scanner_client,
