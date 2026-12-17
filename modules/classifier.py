@@ -1,7 +1,5 @@
 import logging
-from typing import Optional
-
-from pyrogram.types import Message
+from typing import Any
 
 from config import Config
 from modules.imdb_lookup import extract_title_info, lookup_imdb
@@ -23,16 +21,20 @@ def _pick_category(preferred_keys: list[str], fallback: str = "scrap") -> str:
     return fallback
 
 
-async def classify_message(msg: Message) -> str:
+async def classify_message(msg: Any) -> str:
+    media_obj = (
+        getattr(msg, "video", None)
+        or getattr(msg, "document", None)
+        or getattr(msg, "audio", None)
+    )
     text = " ".join(
         part
         for part in (
             getattr(msg, "caption", None) or "",
             getattr(msg, "text", None) or "",
-            getattr(getattr(msg, "video", None) or getattr(msg, "document", None) or getattr(msg, "audio", None), "file_name", None)
-            or "",
+            getattr(media_obj, "file_name", None) or "",
         )
-        if part and part.strip()
+        if isinstance(part, str) and part.strip()
     ).strip()
 
     if not text:
@@ -42,10 +44,10 @@ async def classify_message(msg: Message) -> str:
     imdb_info = await lookup_imdb(text)
 
     kind = ""
-    if imdb_info:
+    if isinstance(imdb_info, dict):
         kind = str(imdb_info.get("kind") or "").lower()
 
-    is_series = info["has_series_tag"] or any(
+    is_series = bool(info.get("has_series_tag")) or any(
         token in kind for token in ("tvseries", "tvminiseries", "tvepisode", "tv")
     )
 
@@ -55,7 +57,7 @@ async def classify_message(msg: Message) -> str:
             fallback="scrap",
         )
 
-    if imdb_info or info["title"]:
+    if imdb_info or info.get("title"):
         return _pick_category(
             ["movies", "bollywood", "hollywood", "web_series", "series"],
             fallback="scrap",
