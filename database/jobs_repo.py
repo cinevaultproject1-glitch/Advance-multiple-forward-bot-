@@ -16,20 +16,12 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return val
     if isinstance(val, float):
         return int(val)
-    if isinstance(val, str):
-        s = val.strip()
-        if re.fullmatch(r"-?\d+", s):
-            return int(s)
-        return default
+    if isinstance(val, str) and re.fullmatch(r"-?\d+", val.strip()):
+        return int(val.strip())
     if isinstance(val, dict):
         for key in ("current_id", "last_message_id", "message_id", "msg_id", "value", "id", "count"):
             if key in val and val[key] is not None:
                 parsed = _safe_int(val[key], default=-10**18)
-                if parsed != -10**18:
-                    return parsed
-        for v in val.values():
-            if isinstance(v, (int, str)) and not isinstance(v, bool):
-                parsed = _safe_int(v, default=-10**18)
                 if parsed != -10**18:
                     return parsed
         return default
@@ -77,13 +69,9 @@ class JobsRepository:
             data.update(progress)
         data.update(kwargs)
 
-        query_id: Any = job_id
-        if isinstance(job_id, str) and ObjectId.is_valid(job_id):
-            query_id = ObjectId(job_id)
+        query_id: Any = ObjectId(job_id) if isinstance(job_id, str) and ObjectId.is_valid(job_id) else job_id
+        update_fields: Dict[str, Any] = {"updated_at": datetime.now(timezone.utc)}
 
-        update_fields: Dict[str, Any] = {
-            "updated_at": datetime.now(timezone.utc),
-        }
         if "current_id" in data:
             update_fields["current_id"] = _safe_int(data.get("current_id"), 0)
         for counter in ("processed", "forwarded", "scrapped", "duplicates"):
@@ -91,9 +79,6 @@ class JobsRepository:
                 update_fields[counter] = _safe_int(data.get(counter), 0)
 
         await self.col.update_one({"_id": query_id}, {"$set": update_fields})
-
-    async def update_job(self, job_id: str, data: Optional[Dict[str, Any]] = None, **kwargs: Any) -> None:
-        await self.update_progress(job_id, progress=data, **kwargs)
 
     async def mark_completed(self, job_id: str) -> None:
         query_id: Any = ObjectId(job_id) if isinstance(job_id, str) and ObjectId.is_valid(job_id) else job_id
