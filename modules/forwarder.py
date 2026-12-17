@@ -21,6 +21,15 @@ logger = logging.getLogger("multiforward.forwarder")
 CHUNK_SIZE = 200
 PROGRESS_EVERY = 50
 MAX_FALLBACK_DOWNLOAD_BYTES = 450 * 1024 * 1024  # 450 MB safety limit for 512MB RAM Render
+_CHANNEL_LOCKS: Dict[int, asyncio.Lock] = {}
+
+
+def _get_channel_lock(channel_id: int) -> asyncio.Lock:
+    lock = _CHANNEL_LOCKS.get(channel_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _CHANNEL_LOCKS[channel_id] = lock
+    return lock
 
 
 def _to_int(val: Any, default: int = 0) -> int:
@@ -98,6 +107,7 @@ class ForwarderEngine:
         if not media:
             text = msg.caption or msg.text or ""
             if not text.strip():
+                logger.warning(f"Fallback skipped for empty/service msg {msg.id}")
                 return False
             while True:
                 try:
@@ -106,7 +116,7 @@ class ForwarderEngine:
                 except FloodWait as fw:
                     await asyncio.sleep(_to_int(getattr(fw, "value", 5), 5) + 1)
                 except Exception as exc:
-                    logger.error(f"Text fallback failed for msg {msg.id}: {exc}")
+                    logger.error(f"Text fallback failed for msg {msg.id} -> {dest_id}: {exc}")
                     return False
 
         fsize = _to_int(getattr(media, "file_size", 0), 0)
@@ -124,6 +134,7 @@ class ForwarderEngine:
                     await asyncio.sleep(_to_int(getattr(fw, "value", 5), 5) + 1)
 
             if not file_path or not os.path.exists(file_path):
+                logger.error(f"download_media returned empty path for msg {msg.id}")
                 return False
 
             caption = msg.caption or ""
@@ -141,7 +152,7 @@ class ForwarderEngine:
                 except FloodWait as fw:
                     await asyncio.sleep(_to_int(getattr(fw, "value", 5), 5) + 1)
         except Exception as exc:
-            logger.error(f"Download/upload fallback failed for msg {msg.id}: {exc}")
+            logger.error(f"Download/upload fallback failed for msg {msg.id} -> {dest_id}: {exc}")
             return False
         finally:
             if file_path and os.path.exists(file_path):
@@ -285,61 +296,68 @@ class ForwarderEngine:
         s_id = _to_int(start_id, 0)
         e_id = _to_int(end_id, 0)
 
-        await self._ensure_peer(scanner_client, cid)
-        logger.info(f"Batch start job={job_id} ch={cid} start={s_id} end={e_id or 'ALL'}")
+        lock = _get_channel_lock(cid)
+        if lock.locked():
+            logger.info(f"Skipping duplicate batch trigger for locked channel {cid} (job={job_id})")
+            await jobs_repo.mark_completed(job_id)
+            return
 
-        stats = {
-            "processed": 0,
-            "forwarded": 0,
-            "scrapped": 0,
-            "duplicates": 0,
-            "failed": 0,
-            "last_seen_id": s_id,
-        }
-        seen_in_run: Set[str] = set()
-        chunk: List[Message] = []
+        async with lock:
+            await self._ensure_peer(scanner_client, cid)
+            logger.info(f"Batch start job={job_id} ch={cid} start={s_id} end={e_id or 'ALL'}")
 
-        try:
-            async for m in scanner_client.get_chat_history(cid):
-                mid = _to_int(getattr(m, "id", 0), 0)
-                if mid <= 0:
-                    continue
-                if e_id and mid > e_id:
-                    continue
-                if s_id and mid <= s_id:
-                    break
-                chunk.append(m)
-                if len(chunk) >= CHUNK_SIZE:
+            stats = {
+                "processed": 0,
+                "forwarded": 0,
+                "scrapped": 0,
+                "duplicates": 0,
+                "failed": 0,
+                "last_seen_id": s_id,
+            }
+            seen_in_run: Set[str] = set()
+            chunk: List[Message] = []
+
+            try:
+                async for m in scanner_client.get_chat_history(cid):
+                    mid = _to_int(getattr(m, "id", 0), 0)
+                    if mid <= 0:
+                        continue
+                    if e_id and mid > e_id:
+                        continue
+                    if s_id and mid <= s_id:
+                        continue
+                    chunk.append(m)
+                    if len(chunk) >= CHUNK_SIZE:
+                        await self._process_chunk(
+                            scanner_client, chunk, job_id, cid, category_override, seen_in_run, stats
+                        )
+                        chunk.clear()
+                        gc.collect()
+
+                if chunk:
                     await self._process_chunk(
                         scanner_client, chunk, job_id, cid, category_override, seen_in_run, stats
                     )
                     chunk.clear()
                     gc.collect()
 
-            if chunk:
-                await self._process_chunk(
-                    scanner_client, chunk, job_id, cid, category_override, seen_in_run, stats
+                seen_in_run.clear()
+                await jobs_repo.update_progress(
+                    job_id,
+                    {
+                        "current_id": stats["last_seen_id"],
+                        "processed": stats["processed"],
+                        "forwarded": stats["forwarded"],
+                        "scrapped": stats["scrapped"],
+                        "duplicates": stats["duplicates"],
+                    },
                 )
-                chunk.clear()
-                gc.collect()
-
-            seen_in_run.clear()
-            await jobs_repo.update_progress(
-                job_id,
-                {
-                    "current_id": stats["last_seen_id"],
-                    "processed": stats["processed"],
-                    "forwarded": stats["forwarded"],
-                    "scrapped": stats["scrapped"],
-                    "duplicates": stats["duplicates"],
-                },
-            )
-            await jobs_repo.mark_completed(job_id)
-            logger.info(
-                f"Batch done job={job_id} ch={cid}: processed={stats['processed']} "
-                f"fwd={stats['forwarded']} scrap={stats['scrapped']} dup={stats['duplicates']} fail={stats['failed']}"
-            )
-        except Exception as exc:
-            logger.error(f"Batch failed job={job_id} ch={cid}: {exc}", exc_info=True)
-            await jobs_repo.mark_failed(job_id, str(exc))
-                            
+                await jobs_repo.mark_completed(job_id)
+                logger.info(
+                    f"Batch done job={job_id} ch={cid}: processed={stats['processed']} "
+                    f"fwd={stats['forwarded']} scrap={stats['scrapped']} dup={stats['duplicates']} fail={stats['failed']}"
+                )
+            except Exception as exc:
+                logger.error(f"Batch failed job={job_id} ch={cid}: {exc}", exc_info=True)
+                await jobs_repo.mark_failed(job_id, str(exc))
+        
