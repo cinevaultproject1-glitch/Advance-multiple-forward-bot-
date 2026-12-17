@@ -2,9 +2,9 @@ import asyncio
 import gc
 import hashlib
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional, Set
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from pyrogram import Client
 from pyrogram.errors import FloodWait
@@ -14,302 +14,213 @@ from config import Config
 from database.checkpoints_repo import checkpoints_repo
 from database.duplicates_repo import duplicates_repo
 from database.jobs_repo import jobs_repo
+from modules.classifier import classify_message
 
 logger = logging.getLogger("multiforward.forwarder")
 
 CHUNK_SIZE = 200
 PROGRESS_EVERY = 50
-SEEN_CACHE_RESET_EVERY = 5000
-
-_URL_RE = re.compile(r"https?://[^\s<>'\"]+", re.IGNORECASE)
-_MENTION_RE = re.compile(r"@\w+")
-_NOISE_RE = re.compile(
-    r"\b(join|channel|group|backup|link|links|free|download|watch|online|hd|cam|rip|web-?dl|webrip|bluray|hevc|x264|x265|10bit|aac|esub|sub|hindi|english|dual|audio|mkv|mp4)\b",
-    re.IGNORECASE,
-)
+MAX_FALLBACK_DOWNLOAD_BYTES = 450 * 1024 * 1024  # 450 MB safety limit for 512MB RAM Render
 
 
-def _safe_int(val: Any, default: int = 0) -> int:
+def _to_int(val: Any, default: int = 0) -> int:
     if val is None or isinstance(val, bool):
         return default
     if isinstance(val, int):
         return val
-    if isinstance(val, float):
-        return int(val)
-    if isinstance(val, str):
-        s = val.strip()
-        if re.fullmatch(r"-?\d+", s):
-            return int(s)
-        return default
+    if isinstance(val, str) and re.fullmatch(r"-?\d+", val.strip()):
+        return int(val.strip())
     if isinstance(val, dict):
-        for key in ("last_message_id", "message_id", "msg_id", "checkpoint", "value", "id", "count"):
-            if key in val and val[key] is not None:
-                extracted = _safe_int(val[key], default=None)  # type: ignore[arg-type]
-                if extracted is not None:
-                    return extracted
-        for v in val.values():
-            if isinstance(v, (int, str)) and not isinstance(v, bool):
-                extracted = _safe_int(v, default=None)  # type: ignore[arg-type]
-                if extracted is not None:
-                    return extracted
-        return default
-    try:
-        return int(val)
-    except Exception:
-        return default
+        for k in ("current_id", "last_message_id", "message_id", "msg_id", "value", "id"):
+            if k in val and isinstance(val[k], (int, str)) and not isinstance(val[k], bool):
+                return _to_int(val[k], default)
+    return default
 
 
 class ForwarderEngine:
     def __init__(self, sender_client: Client):
         self.sender = sender_client
+        self._warmed_peers: Set[int] = set()
 
-    @staticmethod
-    def _sha256(raw: str) -> str:
-        return hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()
-
-    @staticmethod
-    def _normalize_url(raw_url: str) -> str:
+    async def _ensure_peer(self, client: Client, chat_id: int) -> None:
+        cid = _to_int(chat_id, 0)
+        if not cid or cid in self._warmed_peers:
+            return
         try:
-            cleaned = raw_url.strip().rstrip(".,);]}>\"'")
-            parsed = urlparse(cleaned)
-            host = (parsed.netloc or "").lower().removeprefix("www.")
-            path = re.sub(r"/+", "/", parsed.path or "").rstrip("/")
-            kept_qs = [
-                (k, v)
-                for k, v in parse_qsl(parsed.query, keep_blank_values=False)
-                if not k.lower().startswith(("utm_", "ref", "fbclid", "gclid"))
-            ]
-            query = urlencode(sorted(kept_qs))
-            if not host:
-                return ""
-            return urlunparse(("", host, path, "", query, "")).lstrip("/")
-        except Exception:
-            return ""
+            await client.get_chat(cid)
+            self._warmed_peers.add(cid)
+        except Exception as exc:
+            logger.debug(f"Peer warmup notice for {cid}: {exc}")
 
     @staticmethod
-    def _normalize_title_key(text: str) -> str:
-        if not text:
-            return ""
-        t = _URL_RE.sub(" ", text)
-        t = _MENTION_RE.sub(" ", t)
-        t = t.lower()
-
-        years = re.findall(r"\b(?:19|20)\d{2}\b", t)
-        episodes = re.findall(r"\bs\d{1,2}\s*e\d{1,2}\b|\bseason\s*\d+\b", t)
-        qualities = re.findall(r"\b(?:360p|480p|720p|1080p|2160p|4k)\b", t)
-
-        t = _NOISE_RE.sub(" ", t)
-        t = re.sub(r"[^a-z0-9\s]+", " ", t)
-        t = re.sub(r"\s+", " ", t).strip()
-
-        words = [w for w in t.split() if len(w) > 1 and not w.isdigit()]
-        base = " ".join(words[:6])
-        if not base:
-            return ""
-
-        extras: List[str] = [base]
-        if years:
-            extras.append(years[0])
-        if episodes:
-            extras.append(re.sub(r"\s+", "", episodes[0]))
-        if qualities:
-            extras.append(qualities[0])
-        return "|".join(extras)
-
-    @classmethod
-    def _build_signatures(cls, msg: Message) -> List[str]:
-        sigs: List[str] = []
-
-        media = msg.video or msg.document or msg.audio
+    def _signature(msg: Message) -> str:
+        media = msg.video or msg.document or msg.audio or msg.photo
+        parts: List[str] = []
         if media:
             uid = getattr(media, "file_unique_id", "") or ""
-            fsize = _safe_int(getattr(media, "file_size", 0), 0)
-            if uid:
-                sigs.append(cls._sha256(f"media:{uid}:{fsize}"))
-            fname = getattr(media, "file_name", "") or ""
-            norm_fname = cls._normalize_title_key(fname)
-            if norm_fname:
-                sigs.append(cls._sha256(f"fname:{norm_fname}:{fsize // (1024 * 1024)}mb"))
-        elif msg.photo and getattr(msg.photo, "file_unique_id", ""):
-            sigs.append(cls._sha256(f"photo:{msg.photo.file_unique_id}"))
-
-        combined_text = " ".join(
-            part for part in (msg.caption or "", msg.text or "") if part and part.strip()
-        )
-
-        if combined_text:
-            for m in _URL_RE.findall(combined_text):
-                norm_u = cls._normalize_url(m)
-                if norm_u:
-                    sigs.append(cls._sha256(f"url:{norm_u}"))
-
-            norm_title = cls._normalize_title_key(combined_text)
-            if norm_title and len(norm_title) >= 4:
-                sigs.append(cls._sha256(f"title:{norm_title}"))
-
-        if not sigs:
-            cid = _safe_int(getattr(msg.chat, "id", 0), 0)
-            mid = _safe_int(getattr(msg, "id", 0), 0)
-            sigs.append(cls._sha256(f"msg:{cid}:{mid}"))
-
-        deduped: List[str] = []
-        seen: Set[str] = set()
-        for s in sigs:
-            if s not in seen:
-                seen.add(s)
-                deduped.append(s)
-        return deduped
+            fsize = _to_int(getattr(media, "file_size", 0), 0)
+            parts.append(f"{uid}:{fsize}")
+        text = ((msg.caption or msg.text or "")).strip().lower()
+        if text:
+            parts.append(text[:200])
+        if not parts:
+            cid = _to_int(getattr(msg.chat, "id", 0), 0)
+            mid = _to_int(getattr(msg, "id", 0), 0)
+            parts.append(f"{cid}:{mid}")
+        return hashlib.sha256("|".join(parts).encode("utf-8", errors="ignore")).hexdigest()
 
     @staticmethod
-    def _resolve_destination(category: Optional[str]) -> Optional[int]:
-        if not category:
+    def _destination_for(category: Optional[str]) -> Optional[int]:
+        if not category or category == "scrap":
             return Config.SCRAP_CHANNEL_ID
         if category in Config.MEDIA_TARGET_CHANNELS:
             return Config.MEDIA_TARGET_CHANNELS[category]
         if category in Config.LINK_TARGET_CHANNELS:
             return Config.LINK_TARGET_CHANNELS[category]
-        if category == "scrap":
-            return Config.SCRAP_CHANNEL_ID
         return Config.SCRAP_CHANNEL_ID
 
-    async def _classify(self, msg: Message, category_override: str = "") -> Optional[str]:
+    async def _classify(self, msg: Message, category_override: str = "") -> str:
         if category_override and category_override != "auto":
             return category_override
         try:
-            from modules import classifier as classifier_mod
-
-            if hasattr(classifier_mod, "classify_message"):
-                res = classifier_mod.classify_message(msg)
-                return await res if asyncio.iscoroutine(res) else res
-            if hasattr(classifier_mod, "ContentClassifier"):
-                clf = classifier_mod.ContentClassifier()
-                if hasattr(clf, "classify"):
-                    res = clf.classify(msg)
-                    return await res if asyncio.iscoroutine(res) else res
+            out = await classify_message(msg)
+            if out:
+                return str(out)
         except Exception as exc:
-            logger.warning(f"Classifier fallback to scrap for msg {getattr(msg, 'id', '?')}: {exc}")
+            logger.warning(f"Classifier warning on msg {getattr(msg, 'id', '?')}: {exc}")
         return "scrap"
 
-    async def _is_dup(self, sigs: List[str], seen_in_run: Set[str]) -> bool:
-        for sig in sigs:
-            if sig in seen_in_run:
-                return True
-        for fn_name in ("is_duplicate", "exists", "has_signature"):
-            fn = getattr(duplicates_repo, fn_name, None)
-            if callable(fn):
-                for sig in sigs:
-                    res = fn(sig)
-                    if bool(await res if asyncio.iscoroutine(res) else res):
-                        seen_in_run.add(sig)
-                        return True
+    async def _upload_fallback(self, scanner_client: Client, dest_id: int, msg: Message) -> bool:
+        await self._ensure_peer(scanner_client, _to_int(msg.chat.id, 0))
+        await self._ensure_peer(self.sender, dest_id)
+
+        media = msg.video or msg.document or msg.audio or msg.photo
+        if not media:
+            text = msg.caption or msg.text or ""
+            if not text.strip():
                 return False
-        return False
+            while True:
+                try:
+                    await self.sender.send_message(dest_id, text)
+                    return True
+                except FloodWait as fw:
+                    await asyncio.sleep(_to_int(getattr(fw, "value", 5), 5) + 1)
+                except Exception as exc:
+                    logger.error(f"Text fallback failed for msg {msg.id}: {exc}")
+                    return False
 
-    async def _mark_dup(self, sigs: List[str], seen_in_run: Set[str]) -> None:
-        for sig in sigs:
-            seen_in_run.add(sig)
-        for fn_name in ("mark_seen", "add_duplicate", "mark_processed"):
-            fn = getattr(duplicates_repo, fn_name, None)
-            if callable(fn):
-                for sig in sigs:
-                    res = fn(sig)
-                    if asyncio.iscoroutine(res):
-                        await res
-                return
+        fsize = _to_int(getattr(media, "file_size", 0), 0)
+        if fsize > MAX_FALLBACK_DOWNLOAD_BYTES:
+            logger.warning(f"Skipping fallback download ({fsize} bytes > limit) for msg {msg.id}")
+            return False
 
-    async def _save_checkpoint(self, channel_id: int, msg_id: int) -> None:
-        cp_val = _safe_int(msg_id, 0)
-        for fn_name in ("set_last_message_id", "update_checkpoint", "save_checkpoint"):
-            fn = getattr(checkpoints_repo, fn_name, None)
-            if callable(fn):
-                res = fn(channel_id, cp_val)
-                if asyncio.iscoroutine(res):
-                    await res
-                return
+        file_path: Optional[str] = None
+        try:
+            while True:
+                try:
+                    file_path = await scanner_client.download_media(msg)
+                    break
+                except FloodWait as fw:
+                    await asyncio.sleep(_to_int(getattr(fw, "value", 5), 5) + 1)
 
-    async def _update_job(self, job_id: str, data: Dict[str, Any]) -> None:
-        for fn_name in ("update_job", "update_progress"):
-            fn = getattr(jobs_repo, fn_name, None)
-            if callable(fn):
-                res = fn(job_id, data)
-                if asyncio.iscoroutine(res):
-                    await res
-                return
+            if not file_path or not os.path.exists(file_path):
+                return False
 
-    async def _complete_job(self, job_id: str, status: str = "completed", error: str = "") -> None:
-        if status == "completed":
-            for fn_name in ("mark_completed", "complete_job"):
-                fn = getattr(jobs_repo, fn_name, None)
-                if callable(fn):
-                    res = fn(job_id)
-                    if asyncio.iscoroutine(res):
-                        await res
-                    return
-        else:
-            for fn_name in ("mark_failed", "fail_job"):
-                fn = getattr(jobs_repo, fn_name, None)
-                if callable(fn):
-                    res = fn(job_id, error)
-                    if asyncio.iscoroutine(res):
-                        await res
-                    return
+            caption = msg.caption or ""
+            while True:
+                try:
+                    if msg.video:
+                        await self.sender.send_video(dest_id, file_path, caption=caption)
+                    elif msg.audio:
+                        await self.sender.send_audio(dest_id, file_path, caption=caption)
+                    elif msg.photo:
+                        await self.sender.send_photo(dest_id, file_path, caption=caption)
+                    else:
+                        await self.sender.send_document(dest_id, file_path, caption=caption)
+                    return True
+                except FloodWait as fw:
+                    await asyncio.sleep(_to_int(getattr(fw, "value", 5), 5) + 1)
+        except Exception as exc:
+            logger.error(f"Download/upload fallback failed for msg {msg.id}: {exc}")
+            return False
+        finally:
+            if file_path and os.path.exists(file_path):
+                try:
+                    os.remove(file_path)
+                except Exception:
+                    pass
 
-    async def _copy_with_retry(self, dest_id: int, from_chat_id: int, message_id: int) -> bool:
+    async def _send_message(self, scanner_client: Client, dest_id: int, msg: Message) -> bool:
+        src_cid = _to_int(msg.chat.id, 0)
+        mid = _to_int(msg.id, 0)
+        await self._ensure_peer(self.sender, src_cid)
+        await self._ensure_peer(self.sender, dest_id)
+
         while True:
             try:
                 await self.sender.copy_message(
                     chat_id=dest_id,
-                    from_chat_id=from_chat_id,
-                    message_id=message_id,
+                    from_chat_id=src_cid,
+                    message_id=mid,
                 )
                 return True
             except FloodWait as fw:
-                wait_sec = _safe_int(getattr(fw, "value", 5), 5) + 1
-                logger.warning(f"FloodWait {wait_sec}s while copying msg {message_id} -> {dest_id}")
+                wait_sec = _to_int(getattr(fw, "value", 5), 5) + 1
+                logger.warning(f"FloodWait {wait_sec}s on msg {mid}")
                 await asyncio.sleep(wait_sec)
             except Exception as exc:
-                logger.error(f"Failed to copy msg {message_id} from {from_chat_id} to {dest_id}: {exc}")
-                return False
+                logger.warning(f"copy_message failed for msg {mid} ({exc}), trying download fallback")
+                return await self._upload_fallback(scanner_client, dest_id, msg)
 
     async def process_single_message(
         self,
         msg: Message,
+        scanner_client: Optional[Client] = None,
         category_override: str = "",
         seen_in_run: Optional[Set[str]] = None,
     ) -> str:
         if not msg or not getattr(msg, "chat", None) or getattr(msg, "empty", False) or getattr(msg, "service", False):
             return "skipped"
 
-        run_cache = seen_in_run if seen_in_run is not None else set()
-        sigs = self._build_signatures(msg)
-        if await self._is_dup(sigs, run_cache):
+        sig = self._signature(msg)
+        if seen_in_run is not None and sig in seen_in_run:
+            return "duplicate"
+        if await duplicates_repo.is_duplicate(sig):
+            if seen_in_run is not None:
+                seen_in_run.add(sig)
             return "duplicate"
 
         category = await self._classify(msg, category_override=category_override)
-        dest_id = self._resolve_destination(category)
+        dest_id = _to_int(self._destination_for(category), 0)
         if not dest_id:
             return "no_dest"
 
-        ok = await self._copy_with_retry(
-            dest_id=dest_id,
-            from_chat_id=_safe_int(msg.chat.id, 0),
-            message_id=_safe_int(msg.id, 0),
+        ok = await self._send_message(scanner_client or self.sender, dest_id, msg)
+        if not ok:
+            return "failed"
+
+        route_type = "scrap" if dest_id == _to_int(Config.SCRAP_CHANNEL_ID, 0) else "forward"
+        await duplicates_repo.mark_seen(
+            sig,
+            _to_int(msg.chat.id, 0),
+            dest_id,
+            route_type,
         )
-        if ok:
-            await self._mark_dup(sigs, run_cache)
-            return "scrap" if dest_id == Config.SCRAP_CHANNEL_ID else "forwarded"
-        return "failed"
+        if seen_in_run is not None:
+            seen_in_run.add(sig)
+        return "scrap" if route_type == "scrap" else "forwarded"
 
     async def handle_live_message(self, client: Client, message: Message) -> None:
-        status = await self.process_single_message(message)
+        status = await self.process_single_message(message, scanner_client=client)
         if status in ("forwarded", "scrap"):
-            cid = _safe_int(getattr(message.chat, "id", 0), 0)
-            mid = _safe_int(getattr(message, "id", 0), 0)
-            await self._save_checkpoint(cid, mid)
-            logger.info(f"Live [{status}] chat={cid} msg_id={mid}")
+            await checkpoints_repo.set_last_message_id(
+                _to_int(message.chat.id, 0),
+                _to_int(message.id, 0),
+            )
 
     async def _process_chunk(
         self,
+        scanner_client: Client,
         chunk: List[Message],
         job_id: str,
         channel_id: int,
@@ -317,17 +228,18 @@ class ForwarderEngine:
         seen_in_run: Set[str],
         stats: Dict[str, int],
     ) -> None:
-        chunk.sort(key=lambda x: _safe_int(getattr(x, "id", 0), 0))
+        chunk.sort(key=lambda m: _to_int(getattr(m, "id", 0), 0))
         for msg in chunk:
-            msg_id = _safe_int(getattr(msg, "id", 0), 0)
+            mid = _to_int(getattr(msg, "id", 0), 0)
             status = await self.process_single_message(
                 msg,
+                scanner_client=scanner_client,
                 category_override=category_override,
                 seen_in_run=seen_in_run,
             )
             stats["processed"] += 1
-            if msg_id > stats["last_seen_id"]:
-                stats["last_seen_id"] = msg_id
+            if mid > stats["last_seen_id"]:
+                stats["last_seen_id"] = mid
 
             if status == "forwarded":
                 stats["forwarded"] += 1
@@ -335,14 +247,13 @@ class ForwarderEngine:
                 stats["scrapped"] += 1
             elif status == "duplicate":
                 stats["duplicates"] += 1
+            elif status == "failed":
+                stats["failed"] += 1
 
-            await self._save_checkpoint(channel_id, stats["last_seen_id"])
-
-            if len(seen_in_run) >= SEEN_CACHE_RESET_EVERY:
-                seen_in_run.clear()
+            await checkpoints_repo.set_last_message_id(channel_id, stats["last_seen_id"])
 
             if stats["processed"] % PROGRESS_EVERY == 0:
-                await self._update_job(
+                await jobs_repo.update_progress(
                     job_id,
                     {
                         "current_id": stats["last_seen_id"],
@@ -353,14 +264,13 @@ class ForwarderEngine:
                     },
                 )
                 logger.info(
-                    f"Job {job_id} progress: processed={stats['processed']} | "
-                    f"forwarded={stats['forwarded']}, scrap={stats['scrapped']}, "
-                    f"dup={stats['duplicates']}, last_id={stats['last_seen_id']}"
+                    f"Job {job_id}: processed={stats['processed']} fwd={stats['forwarded']} "
+                    f"scrap={stats['scrapped']} dup={stats['duplicates']} fail={stats['failed']}"
                 )
 
-            delay_sec = float(getattr(Config, "BATCH_DELAY_SEC", 1.2) or 0)
-            if delay_sec > 0:
-                await asyncio.sleep(delay_sec)
+            delay = float(getattr(Config, "BATCH_DELAY_SEC", 1.0) or 0)
+            if delay > 0:
+                await asyncio.sleep(delay)
 
     async def run_batch_job(
         self,
@@ -371,19 +281,19 @@ class ForwarderEngine:
         end_id: int = 0,
         category_override: str = "",
     ) -> None:
-        cid = _safe_int(channel_id, 0)
-        s_id = _safe_int(start_id, 0)
-        e_id = _safe_int(end_id, 0)
+        cid = _to_int(channel_id, 0)
+        s_id = _to_int(start_id, 0)
+        e_id = _to_int(end_id, 0)
 
-        logger.info(
-            f"Starting low-mem full batch job={job_id} channel={cid} "
-            f"start_id={s_id} end_id={e_id or 'ALL'}"
-        )
-        stats: Dict[str, int] = {
+        await self._ensure_peer(scanner_client, cid)
+        logger.info(f"Batch start job={job_id} ch={cid} start={s_id} end={e_id or 'ALL'}")
+
+        stats = {
             "processed": 0,
             "forwarded": 0,
             "scrapped": 0,
             "duplicates": 0,
+            "failed": 0,
             "last_seen_id": s_id,
         }
         seen_in_run: Set[str] = set()
@@ -391,40 +301,30 @@ class ForwarderEngine:
 
         try:
             async for m in scanner_client.get_chat_history(cid):
-                m_id = _safe_int(getattr(m, "id", 0), 0)
-                if m_id <= 0:
+                mid = _to_int(getattr(m, "id", 0), 0)
+                if mid <= 0:
                     continue
-                if e_id and m_id > e_id:
+                if e_id and mid > e_id:
                     continue
-                if s_id and m_id <= s_id:
+                if s_id and mid <= s_id:
                     break
                 chunk.append(m)
                 if len(chunk) >= CHUNK_SIZE:
                     await self._process_chunk(
-                        chunk=chunk,
-                        job_id=job_id,
-                        channel_id=cid,
-                        category_override=category_override,
-                        seen_in_run=seen_in_run,
-                        stats=stats,
+                        scanner_client, chunk, job_id, cid, category_override, seen_in_run, stats
                     )
                     chunk.clear()
                     gc.collect()
 
             if chunk:
                 await self._process_chunk(
-                    chunk=chunk,
-                    job_id=job_id,
-                    channel_id=cid,
-                    category_override=category_override,
-                    seen_in_run=seen_in_run,
-                    stats=stats,
+                    scanner_client, chunk, job_id, cid, category_override, seen_in_run, stats
                 )
                 chunk.clear()
                 gc.collect()
 
             seen_in_run.clear()
-            await self._update_job(
+            await jobs_repo.update_progress(
                 job_id,
                 {
                     "current_id": stats["last_seen_id"],
@@ -434,12 +334,12 @@ class ForwarderEngine:
                     "duplicates": stats["duplicates"],
                 },
             )
-            await self._complete_job(job_id, status="completed")
+            await jobs_repo.mark_completed(job_id)
             logger.info(
-                f"Completed job={job_id} on {cid}: total_processed={stats['processed']}, "
-                f"forwarded={stats['forwarded']}, scrap={stats['scrapped']}, duplicates={stats['duplicates']}"
+                f"Batch done job={job_id} ch={cid}: processed={stats['processed']} "
+                f"fwd={stats['forwarded']} scrap={stats['scrapped']} dup={stats['duplicates']} fail={stats['failed']}"
             )
         except Exception as exc:
-            logger.error(f"Batch job {job_id} failed on {cid}: {exc}", exc_info=True)
-            await self._complete_job(job_id, status="failed", error=str(exc))
-    
+            logger.error(f"Batch failed job={job_id} ch={cid}: {exc}", exc_info=True)
+            await jobs_repo.mark_failed(job_id, str(exc))
+                            
