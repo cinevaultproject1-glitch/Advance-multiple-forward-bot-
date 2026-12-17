@@ -9,7 +9,7 @@ import aiohttp
 logger = logging.getLogger("multiforward.imdb")
 
 _CACHE: Dict[str, Optional[Dict[str, Any]]] = {}
-_CACHE_MAX = 2000
+_CACHE_MAX = 2500
 
 _CLEAN_SPLIT_RE = re.compile(
     r"\b(?:s\d{1,2}|season\s*\d+|ep?\s*\d+|e\d{1,2}|360p|480p|720p|1080p|2160p|4k|"
@@ -26,10 +26,13 @@ def extract_title_info(raw_text: str) -> Dict[str, Any]:
     year = int(years[0]) if years else None
 
     has_series_tag = bool(
-        re.search(r"\b(?:s\d{1,2}(?:\s*e\d{1,2})?|season\s*\d+|episode\s*\d+|ep\s*\d+)\b", text, re.IGNORECASE)
+        re.search(
+            r"\b(?:s\d{1,2}(?:\s*e\d{1,2})?|season\s*\d+|episode\s*\d+|ep\s*\d+)\b",
+            text,
+            re.IGNORECASE,
+        )
     )
 
-    # @mentions, ~ uploader tags, aur release/quality words hata kar clean title nikalo
     cleaned = re.sub(r"https?://\S+", " ", text)
     cleaned = re.sub(r"@\w+", " ", cleaned)
     cleaned = re.sub(r"~[^~]*~", " ", cleaned)
@@ -39,7 +42,6 @@ def extract_title_info(raw_text: str) -> Dict[str, Any]:
     cleaned = re.sub(r"[^a-zA-Z0-9\s]+", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
 
-    # Sirf trailing numbers/years hatao agar title ke aakhir mein aaye hon
     words = cleaned.split()
     while words and re.fullmatch(r"(?:19|20)\d{2}|\d+", words[-1]):
         words.pop()
@@ -77,41 +79,44 @@ async def lookup_imdb(raw_text: str) -> Optional[Dict[str, Any]]:
                 headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
                 async with session.get(api_url, params=params, headers=headers) as resp:
                     if resp.status == 200:
-                        data = await resp.json()
-                        items = data.get("results") or data.get("organic_results") or data.get("d") or []
-                        if items and isinstance(items, list):
-                            first = items[0]
-                            result = {
-                                "title": first.get("title") or first.get("l") or title,
-                                "year": first.get("year") or first.get("y") or info["year"],
-                                "kind": str(first.get("type") or first.get("q") or "").lower(),
-                                "imdb_id": first.get("id") or first.get("title_id") or "",
-                            }
+                        data = await resp.json(content_type=None)
+                        if isinstance(data, dict):
+                            items = data.get("results") or data.get("organic_results") or data.get("d") or []
+                            if isinstance(items, list) and items:
+                                first = items[0]
+                                if isinstance(first, dict):
+                                    result = {
+                                        "title": first.get("title") or first.get("l") or title,
+                                        "year": first.get("year") or first.get("y") or info["year"],
+                                        "kind": str(first.get("type") or first.get("q") or "").lower(),
+                                        "imdb_id": first.get("id") or first.get("title_id") or "",
+                                    }
             else:
-                # IMDb v2 suggestion endpoint fallback (no API key required)
                 first_char = re.sub(r"[^a-z0-9]", "", title.lower())[:1] or "a"
                 slug = quote(re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_") or "title")
                 url = f"https://v2.sg.media-imdb.com/suggestion/{first_char}/{slug}.json"
                 async with session.get(url) as resp:
                     if resp.status == 200:
-                        data = await resp.json()
-                        entries = data.get("d") or []
-                        chosen = None
-                        for item in entries:
-                            if not isinstance(item, dict):
-                                continue
-                            if info["year"] and item.get("y") == info["year"]:
-                                chosen = item
-                                break
-                        if not chosen and entries:
-                            chosen = entries[0]
-                        if isinstance(chosen, dict):
-                            result = {
-                                "title": chosen.get("l") or title,
-                                "year": chosen.get("y") or info["year"],
-                                "kind": str(chosen.get("qid") or chosen.get("q") or "").lower(),
-                                "imdb_id": chosen.get("id") or "",
-                            }
+                        data = await resp.json(content_type=None)
+                        entries = data.get("d") if isinstance(data, dict) else []
+                        if isinstance(entries, list) and entries:
+                            chosen = None
+                            for item in entries:
+                                if isinstance(item, dict) and info["year"] and item.get("y") == info["year"]:
+                                    chosen = item
+                                    break
+                            if not chosen:
+                                for item in entries:
+                                    if isinstance(item, dict):
+                                        chosen = item
+                                        break
+                            if isinstance(chosen, dict):
+                                result = {
+                                    "title": chosen.get("l") or title,
+                                    "year": chosen.get("y") or info["year"],
+                                    "kind": str(chosen.get("qid") or chosen.get("q") or "").lower(),
+                                    "imdb_id": chosen.get("id") or "",
+                                }
     except Exception as exc:
         logger.debug(f"IMDb lookup skipped for '{title}': {exc}")
         result = None
@@ -120,4 +125,4 @@ async def lookup_imdb(raw_text: str) -> Optional[Dict[str, Any]]:
         _CACHE.clear()
     _CACHE[cache_key] = result
     return result
-  
+                                    
