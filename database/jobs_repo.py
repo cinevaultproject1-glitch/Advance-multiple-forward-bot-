@@ -63,7 +63,12 @@ class JobsRepository:
         res = await self.col.insert_one(doc)
         return str(res.inserted_id)
 
-    async def update_progress(self, job_id: str, progress: Optional[Dict[str, Any]] = None, **kwargs: Any) -> None:
+    async def update_progress(
+        self,
+        job_id: str,
+        progress: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> None:
         data: Dict[str, Any] = {}
         if isinstance(progress, dict):
             data.update(progress)
