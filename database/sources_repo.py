@@ -60,6 +60,19 @@ class SourcesRepository:
     async def activate_source(self, channel_id: int, default_category: str = "auto") -> None:
         await self.add_source(channel_id, default_category)
 
+    async def is_active_source(self, channel_id: int) -> bool:
+        cid = _to_int(channel_id, 0)
+        if not cid:
+            return False
+        doc = await self.col.find_one(
+            {
+                "$or": [{"channel_id": cid}, {"chat_id": cid}, {"_id": cid}],
+                "active": {"$ne": False},
+            },
+            {"_id": 1},
+        )
+        return doc is not None
+
     async def get_active_sources(self) -> List[Dict[str, Any]]:
         cursor = self.col.find({"active": {"$ne": False}})
         return [doc async for doc in cursor]
@@ -69,7 +82,7 @@ class SourcesRepository:
         if not cid:
             return
         await self.col.update_one(
-            {"channel_id": cid},
+            {"$or": [{"channel_id": cid}, {"chat_id": cid}, {"_id": cid}]},
             {"$set": {"active": False, "updated_at": datetime.now(timezone.utc)}},
         )
 
